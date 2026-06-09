@@ -1,0 +1,22 @@
+# OdontoAi Voice - Dependencies
+# Otimizado para CPU (sem GPU)
+
+# Core Pipecat
+pipecat-ai[whisper,kokoro]==0.0.75
+
+# API Server
+fastapi==1.1.1
+uvicorn[standard]==0.34.0
+python-dotenv==1.1.1
+websockets==14.0
+
+# Utils
+loguru==0.7.3
+numpy==1.26.4
+pydantic==2.10.6
+
+# OpenAI (LLM)
+openai==1.61.0
+
+# Async support
+aiohttp==3.11.11

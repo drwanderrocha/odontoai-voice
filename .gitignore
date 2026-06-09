@@ -1,0 +1,15 @@
+# OdontoAi Voice
+.env
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+node_modules/
+*.egg-info/
+dist/
+build/
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
