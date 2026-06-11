@@ -1,9 +1,10 @@
 """OdontoAi Voice - Servidor FastAPI.
 
-Serve o client HTML e expõe:
+Serve o cliente HTML e expõe:
 - /         → client de teste
 - /ws       → WebSocket para streaming de voz (Pipecat)
 - /agent/*  → proxy para o OdontoAi Agent
+- /api/*    → Prontuário Odontológico (REST)
 - /health   → health check
 """
 
@@ -18,6 +19,9 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
 
+from src.database import init_db as init_prontuario_db
+from src.api.prontuario_routes import router as prontuario_router
+
 load_dotenv()
 
 AGENT_URL = os.getenv("AGENT_URL", "http://localhost:8090")
@@ -27,8 +31,10 @@ AGENT_URL = os.getenv("AGENT_URL", "http://localhost:8090")
 async def lifespan(app: FastAPI):
     logger.info("OdontoAi Voice Server iniciando...")
     logger.info(f"   Whisper: {os.getenv('WHISPER_MODEL', 'small')} (CPU)")
-    logger.info(f"   Kokoro: {os.getenv('KOKORO_VOICE', 'af_bella')}")
-    logger.info(f"   Agent: {AGENT_URL}")
+    logger.info(f"   LLM: Hermes Agent ({AGENT_URL})")
+    logger.info(f"   TTS: edge-tts {os.getenv('TTS_VOICE', 'pt-BR-FranciscaNeural')}")
+    await init_prontuario_db()
+    logger.info("   Prontuário DB: inicializado")
     yield
     logger.info("OdontoAi Voice Server encerrado.")
 
@@ -51,10 +57,11 @@ app.add_middleware(
 if os.path.exists("client"):
     app.mount("/static", StaticFiles(directory="client"), name="static")
 
+app.include_router(prontuario_router)
+
 
 @app.get("/health")
 async def health_check():
-    # Verificar agent tambem
     agent_ok = False
     try:
         async with httpx.AsyncClient(timeout=5) as client:
@@ -87,6 +94,7 @@ async def root():
             "websocket": "/ws",
             "client": "/static/index.html",
             "agent_chat": "/agent/chat",
+            "prontuario": "/api/patients",
         },
     })
 
@@ -95,7 +103,6 @@ async def root():
 
 @app.post("/agent/chat")
 async def agent_chat_proxy(request: dict):
-    """Proxy para o OdontoAi Agent."""
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.post(f"{AGENT_URL}/chat", json=request)
@@ -115,7 +122,6 @@ async def agent_chat_proxy(request: dict):
 
 @app.post("/agent/triagem")
 async def agent_triagem_proxy(request: dict):
-    """Proxy para triagem odontologica."""
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.post(f"{AGENT_URL}/triagem", json=request)
@@ -131,7 +137,6 @@ async def agent_triagem_proxy(request: dict):
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    """WebSocket para streaming de voz em tempo real via Pipecat."""
     await websocket.accept()
     client_id = f"{websocket.client.host}:{websocket.client.port}"
     logger.info(f"WebSocket conectado: {client_id}")
@@ -170,18 +175,3 @@ async def websocket_endpoint(websocket: WebSocket):
             await websocket.close()
         except Exception:
             pass
-
-
-if __name__ == "__main__":
-    import uvicorn
-
-    host = os.getenv("HOST", "0.0.0.0")
-    port = int(os.getenv("PORT", "8080"))
-
-    uvicorn.run(
-        "server:app",
-        host=host,
-        port=port,
-        reload=True,
-        log_level="info",
-    )

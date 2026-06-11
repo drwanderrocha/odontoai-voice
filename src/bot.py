@@ -1,11 +1,11 @@
-"""OdontoAi Voice - Pipecat Pipeline (versão integrada com Agent).
+"""OdontoAi Voice - Pipecat Pipeline.
 
-Pipeline: Fast Whisper (STT) → Agent API (RAG + Tools) → Kokoro (TTS)
-Otimizado para CPU (sem GPU).
+Pipeline: Fast Whisper (STT) → Hermes Agent (LLM via REST) → edge-tts (TTS)
+Otimizado para CPU (sem GPU). Sem dependências pagas.
 """
 
 import os
-import json
+import sys
 
 import httpx
 from dotenv import load_dotenv
@@ -17,12 +17,15 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.whisper.stt import WhisperSTTService, Model
-from pipecat.services.openai.llm import OpenAILLMService
-from pipecat.services.kokoro.tts import KokoroTTSService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 from pipecat.transports.websocket.fastapi import FastAPIWebsocketParams
 from pipecat.workers.runner import WorkerRunner
+
+# Adicionar src/ ao path para imports locais
+sys.path.insert(0, os.path.dirname(__file__))
+from services.hermes_agent_llm import HermesAgentLLMService
+from services.edge_tts_service import EdgeTTSService
 
 load_dotenv()
 
@@ -100,23 +103,20 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     )
     logger.info(f"Whisper: model={whisper_model.value}, device=cpu, compute=int8")
 
-    # ── LLM: OpenAI com function calling para o Agent ───────
+    # ── LLM: Hermes Agent (via REST) ────────────────────────
     system_prompt = _load_system_prompt()
-    
-    llm = OpenAILLMService(
-        api_key=os.environ["OPENAI_API_KEY"],
-        settings=OpenAILLMService.Settings(
-            system_instruction=system_prompt,
-        ),
+    llm = HermesAgentLLMService(
+        agent_url=AGENT_URL,
+        model=os.getenv("LLM_MODEL", "hermes"),
     )
-    logger.info("LLM: OpenAI configurado")
+    logger.info(f"LLM: Hermes Agent via {AGENT_URL}")
 
-    # ── TTS: Kokoro (local, CPU, gratuito) ──────────────────
-    tts = KokoroTTSService(
-        voice_id=os.getenv("KOKORO_VOICE", "af_bella"),
-        language=os.getenv("KOKORO_LANGUAGE", "pt"),
+    # ── TTS: edge-tts (gratuito, local, PT-BR) ──────────────
+    tts = EdgeTTSService(
+        voice=os.getenv("TTS_VOICE", "pt-BR-FranciscaNeural"),
+        language=os.getenv("TTS_LANGUAGE", "pt-BR"),
     )
-    logger.info(f"Kokoro: voice={os.getenv('KOKORO_VOICE', 'af_bella')}")
+    logger.info(f"TTS: edge-tts voice={os.getenv('TTS_VOICE', 'pt-BR-FranciscaNeural')}")
 
     # ── Pipeline ─────────────────────────────────────────────
     pipeline = Pipeline([stt, llm, tts, transport.output()])
@@ -131,7 +131,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         logger.info("Cliente conectado")
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
-    await runner.add_workers(worker)
+    await runner.add_worker(worker)
     await runner.run()
 
 

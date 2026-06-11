@@ -11,14 +11,19 @@ Arquitetura:
 
 import os
 import json
+import re
 from typing import Optional
 from datetime import datetime
+from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from loguru import logger
+
+from src.database import init_db, close_db
+from src.services import prontuario_service as prontuario
 
 load_dotenv()
 
@@ -303,14 +308,15 @@ class OdontoAgent:
     def __init__(self):
         self.rag = RAGEngine()
         self.tools = OdontoTools()
+        self._current_patient: Optional[dict] = None
         logger.info("OdontoAgent inicializado.")
 
-    def process(self, message: str, context: dict = None) -> AgentResponse:
+    async def process(self, message: str, context: dict = None) -> AgentResponse:
         """Processa uma mensagem do paciente e retorna resposta."""
         logger.info(f"Processando: '{message}'")
         
         # 1. Tentar usar tools primeiro
-        tool_result = self._try_tools(message)
+        tool_result = await self._try_tools(message)
         if tool_result:
             return tool_result
         
@@ -328,7 +334,7 @@ class OdontoAgent:
             should_escalate=False
         )
 
-    def _try_tools(self, message: str) -> Optional[AgentResponse]:
+    async def _try_tools(self, message: str) -> Optional[AgentResponse]:
         """Tenta usar uma tool baseada na mensagem."""
         msg_lower = message.lower()
         
@@ -381,6 +387,159 @@ class OdontoAgent:
                 should_escalate=False
             )
         
+        # ── Prontuário Tools ─────────────────────────────────
+        # Buscar paciente por CPF
+        cpf_match = re.search(r"(\d{3}\.?\d{3}\.?\d{3}-?\d{2})", message)
+        if cpf_match:
+            cpf = cpf_match.group(1)
+            patient = prontuario.find_patient_by_cpf(cpf)
+            if patient:
+                self._current_patient = patient
+                return AgentResponse(
+                    response=(
+                        f"Encontrei seu cadastro, {patient['nome']}! "
+                        f"Seu CPF termina em {cpf[-2:]}. "
+                        "Como posso ajudar hoje?"
+                    ),
+                    tool_used="buscar_paciente_cpf",
+                    confidence=1.0,
+                    should_escalate=False,
+                )
+            else:
+                return AgentResponse(
+                    response=(
+                        "Não encontrei seu cadastro com esse CPF. "
+                        "Gostaria de se cadastrar? Me diga seu nome completo e data de nascimento."
+                    ),
+                    tool_used="buscar_paciente_cpf",
+                    confidence=0.9,
+                    should_escalate=False,
+                )
+        
+        # Registro de novo paciente (nome + data nascimento)
+        if any(p in msg_lower for p in ["quero me cadastrar", "meu nome é", "me chamo", "cadastrar"]):
+            # Tentar extrair nome e data
+            name = None
+            dob = None
+            for prefix in ["meu nome é ", "me chamo "]:
+                if prefix in msg_lower:
+                    rest = message[message.lower().index(prefix) + len(prefix):]
+                    name = rest.split(",")[0].split(" e ")[0].strip()
+                    break
+            
+            date_match = re.search(r"(\d{2}/\d{2}/\d{4})", message)
+            if date_match:
+                parts = date_match.group(1).split("/")
+                dob = f"{parts[2]}-{parts[1]}-{parts[0]}"
+            
+            if name and dob and "cpf" in msg_lower and cpf_match:
+                cpf = cpf_match.group(1)
+                email_match = re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", message)
+                email = email_match.group(0) if email_match else None
+                result = prontuario.create_patient_sync(
+                    nome=name, cpf=cpf, data_nascimento=dob, email=email
+                )
+                if result:
+                    self._current_patient = result
+                    return AgentResponse(
+                        response=(
+                            f"Cadastro realizado com sucesso, {result['nome']}! "
+                            "Seu prontuário foi criado. Como posso ajudar?"
+                        ),
+                        tool_used="criar_paciente",
+                        confidence=1.0,
+                        should_escalate=False,
+                    )
+                else:
+                    return AgentResponse(
+                        response="Desculpe, houve um erro ao criar seu cadastro. Tente novamente.",
+                        tool_used="criar_paciente",
+                        confidence=0.7,
+                        should_escalate=True,
+                    )
+        
+        # Agendamento de consulta
+        if any(p in msg_lower for p in ["agendar", "marcar consulta", "quero uma consulta"]):
+            patient = getattr(self, "_current_patient", None)
+            if not patient:
+                # Tentar buscar por identificação na mensagem
+                name_match = re.search(r"(?:para|pro|pra)\s+(\w+(?:\s+\w+){1,3})", msg_lower)
+                if name_match:
+                    found = prontuario.find_patient_by_name(name_match.group(1))
+                    if found:
+                        patient = found
+                        self._current_patient = patient
+            
+            if patient:
+                date_match = re.search(r"(\d{2}/\d{2}/\d{4})", message)
+                if date_match:
+                    parts = date_match.group(1).split("/")
+                    data = f"{parts[2]}-{parts[1]}-{parts[0]}"
+                    record = prontuario.schedule_appointment_sync(
+                        patient_id=patient["id"],
+                        data_consulta=data,
+                        dentist_id="OdontoAi",
+                        status="agendado",
+                    )
+                    if record:
+                        return AgentResponse(
+                            response=(
+                                f"Perfeito! Sua consulta foi agendada para {date_match.group(1)}. "
+                                "Enviaremos um lembrete. Posso ajudar com mais algo?"
+                            ),
+                            tool_used="agendar_consulta",
+                            confidence=1.0,
+                            should_escalate=False,
+                        )
+                else:
+                    return AgentResponse(
+                        response=(
+                            f"Claro, {patient['nome']}! Para qual data gostaria de agendar? "
+                            "Por favor, me informe a data no formato dia/mês/ano."
+                        ),
+                        tool_used="agendar_consulta",
+                        confidence=0.9,
+                        should_escalate=False,
+                    )
+            else:
+                return AgentResponse(
+                    response=(
+                        "Para agendar, preciso primeiro identificar você. "
+                        "Por favor, me informe seu CPF ou nome completo."
+                    ),
+                    tool_used="agendar_consulta",
+                    confidence=0.8,
+                    should_escalate=False,
+                )
+        
+        # Histórico do paciente
+        if any(p in msg_lower for p in ["meu histórico", "meus registros", "minhas consultas", "meu prontuário"]):
+            patient = getattr(self, "_current_patient", None)
+            if patient:
+                history = prontuario.get_patient_history_sync(patient["id"])
+                if history:
+                    n_consultas = len(history.get("records", []))
+                    n_planos = len(history.get("treatment_plans", []))
+                    return AgentResponse(
+                        response=(
+                            f"{patient['nome']}, você tem {n_consultas} consultas registradas "
+                            f"e {n_planos} planos de tratamento. "
+                            "Deseja detalhes de alguma consulta específica?"
+                        ),
+                        tool_used="historico_paciente",
+                        confidence=1.0,
+                        should_escalate=False,
+                    )
+            return AgentResponse(
+                response=(
+                    "Para consultar seu histórico, preciso primeiro identificar você. "
+                    "Por favor, informe seu CPF."
+                ),
+                tool_used="historico_paciente",
+                confidence=0.8,
+                should_escalate=False,
+            )
+        
         return None
 
     def _generate_response(self, message: str, rag_context: str, context: dict = None) -> str:
@@ -425,10 +584,21 @@ class OdontoAgent:
 
 agent = OdontoAgent()
 
+
+@asynccontextmanager
+async def agent_lifespan(app: FastAPI):
+    logger.info("OdontoAi Agent iniciando...")
+    await init_db()
+    yield
+    await close_db()
+    logger.info("OdontoAi Agent encerrado.")
+
+
 app = FastAPI(
     title="OdontoAi Agent API",
     description="Cérebro do assistente odontológico - RAG + Tools",
     version="1.0.0",
+    lifespan=agent_lifespan,
 )
 
 app.add_middleware(
@@ -449,7 +619,7 @@ async def health():
 async def chat(request: AgentRequest):
     """Endpoint principal de chat."""
     try:
-        return agent.process(request.message, request.context)
+        return await agent.process(request.message, request.context)
     except Exception as e:
         logger.error(f"Erro no chat: {e}")
         raise HTTPException(status_code=500, detail=str(e))

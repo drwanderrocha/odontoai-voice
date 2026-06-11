@@ -1,0 +1,19 @@
+# OdontoAi Voice - Dependencies
+
+# Core Pipecat (already installed in Hermes, but just in case)
+pipecat-ai[whisper,kokoro]
+
+# API Server
+fastapi>=0.115.0
+uvicorn[standard]>=0.34.0
+python-dotenv>=1.0.0
+httpx>=0.27.0
+websockets>=14.0
+
+# Utils
+loguru>=0.7.0
+numpy>=1.26.0
+pydantic>=2.10.0
+
+# OpenAI (LLM)
+openai>=1.50.0
