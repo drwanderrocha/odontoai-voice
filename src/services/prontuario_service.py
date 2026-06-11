@@ -406,3 +406,24 @@ def get_patient_history_sync(patient_id: int) -> Optional[dict]:
             history = await get_patient_history(session, patient_id)
             return history.model_dump() if history else None
     return _run(_get())
+
+
+def create_prescription_sync(
+    patient_id: int, dentist_id: str, data: str, **kwargs
+) -> Optional[dict]:
+    from src.models.prontuario import PrescriptionCreate
+    async def _create():
+        async with async_session() as session:
+            data_obj = PrescriptionCreate(
+                patient_id=patient_id,
+                dentist_id=dentist_id,
+                data=data,
+                **kwargs,
+            )
+            prescription = await create_prescription(session, data_obj)
+            return prescription.model_dump()
+    try:
+        return _run(_create())
+    except Exception as e:
+        logger.error(f"Erro ao criar prescrição sync: {e}")
+        return None

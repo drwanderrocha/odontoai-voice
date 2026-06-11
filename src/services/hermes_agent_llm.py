@@ -1,34 +1,64 @@
-"""LLM Service wrapper que chama o Hermes Agent via REST.
+"""LLM Service wrapper que chama o Hermes Agent via CLI com integração ao prontuário.
 
 Compatível com a interface LLMService do Pipecat 0.0.75.
+Usa o comando 'hermes chat -q' para obter respostas do agente.
+Mantém contexto do paciente e preenche prontuário automaticamente.
 """
 
+import asyncio
+import json
 import os
-from typing import AsyncGenerator
+import re
+import subprocess
+from typing import AsyncGenerator, Optional
 
-import httpx
 from loguru import logger
-from pipecat.frames.frames import Frame, StartFrame, EndFrame, CancelFrame, LLMFullResponseStartFrame, LLMFullResponseEndFrame, LLMTextFrame, FunctionCallFromLLM
-from pipecat.processors.aggregators.openai_llm_context import OpenAILLMContext
+from pipecat.frames.frames import (
+    Frame,
+    StartFrame,
+    EndFrame,
+    CancelFrame,
+    LLMFullResponseStartFrame,
+    LLMFullResponseEndFrame,
+    LLMTextFrame,
+    LLMMessagesFrame,
+)
 from pipecat.services.llm_service import LLMService
+
+# Importar prontuário (sync wrappers)
+import sys
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from services import prontuario_service as pront
 
 
 class HermesAgentLLMService(LLMService):
-    """LLM que chama o Hermes Agent via REST nos endpoints /chat ou /ws."""
+    """LLM que chama o Hermes Agent via CLI com preenchimento de prontuário."""
 
     def __init__(self, agent_url: str = None, **kwargs):
         super().__init__(**kwargs)
-        self._agent_url = agent_url or os.getenv("AGENT_URL", "http://localhost:8090")
-        logger.info(f"HermesAgentLLM: url={self._agent_url}")
+        self._agent_url = agent_url or os.getenv("AGENT_URL", "")
+        self._model = os.getenv("LLM_MODEL", "openrouter/owl-alpha")
+
+        # Contexto do paciente atual (preenchido durante a conversa)
+        self._current_patient: Optional[dict] = None
+        self._session_id: Optional[str] = None
+        self._dentist_id: str = os.getenv("DENTIST_ID", "Dr. Wander")
+
+        # Histórico de mensagens para contexto
+        self._conversation_history: list[dict] = []
+
+        logger.info(f"HermesAgentLLM: model={self._model}, dentist={self._dentist_id}")
 
     def can_generate_metrics(self) -> bool:
         return False
 
     async def start(self, frame: StartFrame):
-        pass
+        self._current_patient = None
+        self._conversation_history = []
+        logger.info("HermesAgentLLM: sessão iniciada")
 
     async def stop(self, frame: EndFrame):
-        pass
+        logger.info("HermesAgentLLM: sessão encerrada")
 
     async def cancel(self, frame: CancelFrame):
         pass
@@ -42,58 +72,275 @@ class HermesAgentLLMService(LLMService):
             await self.stop(frame)
         elif isinstance(frame, CancelFrame):
             await self.cancel(frame)
-        elif isinstance(frame, LLMFullResponseStartFrame):
-            # Processar mensagens acumuladas
-            context = frame.context if hasattr(frame, "context") else None
-            if context:
-                await self._process_context(context)
+        elif isinstance(frame, LLMMessagesFrame):
+            await self._handle_messages(frame)
 
-    async def _process_context(self, context: OpenAILLMContext):
-        """Envia mensagens do contexto pro Hermes Agent."""
-        messages = context.get_messages()
+    async def _handle_messages(self, frame: LLMMessagesFrame):
+        """Envia mensagens acumuladas pro Hermes Agent com contexto do prontuário."""
+        messages = frame.messages if hasattr(frame, "messages") else []
         if not messages:
             return
 
         # Pegar última mensagem do usuário
         user_msg = None
         for msg in reversed(messages):
-            if msg.get("role") == "user":
-                user_msg = msg.get("content", "")
-                if isinstance(user_msg, list):
-                    # Extrair texto de mensagens com múltiplas partes
-                    texts = [p.get("text", "") for p in user_msg if isinstance(p, dict) and p.get("type") == "text"]
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                content = msg.get("content", "")
+                if isinstance(content, list):
+                    texts = [
+                        p.get("text", "")
+                        for p in content
+                        if isinstance(p, dict) and p.get("type") == "text"
+                    ]
                     user_msg = " ".join(texts)
+                elif isinstance(content, str):
+                    user_msg = content
                 break
 
         if not user_msg:
             logger.warning("HermesAgentLLM: sem mensagem de usuário")
             return
 
-        logger.debug(f"HermesAgentLLM: {user_msg[:100]}")
+        logger.info(f"HermesAgentLLM: processando: {user_msg[:80]}...")
 
+        # 1. Identificar paciente se mencionado
+        await self._try_identify_patient(user_msg)
+
+        # 2. Montar prompt com contexto do prontuário
+        prompt = self._build_prompt(user_msg)
+
+        # 3. Chamar o agente
         try:
-            response = await self._call_agent(user_msg)
+            response = await self._call_agent(prompt)
             if response:
+                # 4. Extrair dados clínicos da resposta e salvar no prontuário
+                await self._extract_and_save_clinical_data(user_msg, response)
+
+                # 5. Atualizar histórico
+                self._conversation_history.append({
+                    "role": "user",
+                    "content": user_msg,
+                })
+                self._conversation_history.append({
+                    "role": "assistant",
+                    "content": response,
+                })
+
+                # 6. Enviar resposta
                 await self.push_frame(LLMFullResponseStartFrame())
                 await self.push_frame(LLMTextFrame(response))
                 await self.push_frame(LLMFullResponseEndFrame())
         except Exception as e:
             logger.error(f"HermesAgentLLM erro: {e}")
 
-    async def _call_agent(self, message: str) -> str:
-        """Chama o Agent via REST."""
-        try:
-            async with httpx.AsyncClient(timeout=60) as client:
-                resp = await client.post(
-                    f"{self._agent_url}/chat",
-                    json={"message": message},
-                    headers={"Content-Type": "application/json"},
+    def _build_prompt(self, user_msg: str) -> str:
+        """Monta o prompt com contexto do prontuário."""
+        parts = []
+
+        # System prompt base
+        parts.append(
+            "Você é o OdontoAi, assistente odontológico por voz. "
+            "Responda em português brasileiro, de forma breve e amigável. "
+            "Sempre recomende consulta com dentista para diagnósticos."
+        )
+
+        # Contexto do paciente atual
+        if self._current_patient:
+            p = self._current_patient
+            parts.append(
+                f"\n--- PACIENTE ATUAL ---\n"
+                f"Nome: {p.get('nome', 'N/A')}\n"
+                f"CPF: {p.get('cpf', 'N/A')}\n"
+                f"Convênio: {p.get('convenio', 'N/A')}\n"
+                f"ID: {p.get('id', 'N/A')}\n"
+            )
+
+            # Histórico recente
+            history = pront.get_patient_history_sync(p["id"])
+            if history and history.get("records"):
+                parts.append("Últimos procedimentos:")
+                for rec in history["records"][:5]:
+                    parts.append(
+                        f"  - {rec.get('data_consulta', '?')}: "
+                        f"{rec.get('procedimento', '?')} "
+                        f"({rec.get('status', '?')})"
+                    )
+                parts.append("--- FIM PACIENTE ---\n")
+
+        # Instruções de preenchimento de prontuário
+        parts.append(
+            "\n--- INSTRUÇÕES ---\n"
+            "Quando o paciente mencionar procedimentos, tratamentos, medicamentos "
+            "ou dados clínicos, você DEVE usar as ferramentas disponíveis para:\n"
+            "1. Criar/atualizar registros odontológicos (records)\n"
+            "2. Criar planos de tratamento quando indicado\n"
+            "3. Criar prescreções quando indicado\n"
+            "4. Buscar histórico do paciente quando relevante\n"
+            "Use as ferramentas de prontuário disponíveis.\n"
+        )
+
+        # Mensagem do usuário
+        parts.append(f"\nMensagem do paciente: {user_msg}")
+
+        return "\n".join(parts)
+
+    async def _try_identify_patient(self, user_msg: str):
+        """Tenta identificar o paciente pela mensagem."""
+        import re
+
+        # Procurar CPF na mensagem (11 dígitos)
+        cpf_match = re.search(r'\b(\d{11})\b', user_msg)
+        if cpf_match:
+            cpf = cpf_match.group(1)
+            patient = pront.find_patient_by_cpf(cpf)
+            if patient:
+                self._current_patient = patient
+                logger.info(f"Paciente identificado por CPF: {patient['nome']}")
+                return
+
+        # Procurar nome (se mencionar "meu nome é" ou "sou o/a")
+        name_match = re.search(
+            r'(?:meu nome é|sou o|sou a|nome é|eu sou)\s+([A-ZÀ-Ú][a-zà-ú]+(?:\s+[A-ZÀ-Ú][a-zà-ú]+){1,4})',
+            user_msg,
+            re.IGNORECASE,
+        )
+        if name_match:
+            name = name_match.group(1).strip()
+            patient = pront.find_patient_by_name(name)
+            if patient:
+                self._current_patient = patient
+                logger.info(f"Paciente identificado por nome: {patient['nome']}")
+                return
+
+    async def _extract_and_save_clinical_data(self, user_msg: str, response: str):
+        """Extrai dados clínicos da conversa e salva no prontuário."""
+        if not self._current_patient:
+            return
+
+        patient_id = self._current_patient.get("id")
+        if not patient_id:
+            return
+
+        # Detectar menção a procedimentos
+        procedimentos_keywords = [
+            "limpeza", "restauração", "extração", "canal", "coroa",
+            "facetas", "clareamento", "alinhador", "aparelho",
+            "implante", "prótese", "ponte", "selante", "flúor",
+        ]
+
+        msg_lower = (user_msg + " " + response).lower()
+        procedimentos_encontrados = [
+            p for p in procedimentos_keywords if p in msg_lower
+        ]
+
+        if procedimentos_encontrados:
+            logger.info(f"Procedimentos detectados: {procedimentos_encontrados}")
+
+            # Criar registro odontológico
+            try:
+                record = pront.schedule_appointment_sync(
+                    patient_id=patient_id,
+                    data_consulta="2026-06-11",
+                    dentist_id=self._dentist_id,
+                    procedimento=", ".join(procedimentos_encontrados),
+                    descricao=f"Procedimentos mencionados: {', '.join(procedimentos_encontrados)}",
+                    status="em_andamento",
                 )
-                data = resp.json()
-                return data.get("response", data.get("reply", ""))
-        except httpx.ConnectError:
-            logger.error(f"Agent indisponível em {self._agent_url}")
-            return "Sistema indisponível. Tente novamente em instantes."
+                if record:
+                    logger.info(f"Registro criado: {record.get('id')}")
+            except Exception as e:
+                logger.error(f"Erro ao criar registro: {e}")
+
+        # Detectar menção a medicamentos
+        medicamentos_keywords = [
+            "amoxicilina", "ibuprofeno", "paracetamol", "dipirona",
+            "clindamicina", "azitromicina", "nimesulida", "diclofenaco",
+            "omeprazol", "ranitidina", "loratadina", "dexclorfeniramina",
+        ]
+
+        medicamentos_encontrados = [
+            m for m in medicamentos_keywords if m in msg_lower
+        ]
+
+        if medicamentos_encontrados:
+            logger.info(f"Medicamentos detectados: {medicamentos_encontrados}")
+
+            try:
+                prescription = pront.create_prescription_sync(
+                    patient_id=patient_id,
+                    dentist_id=self._dentist_id,
+                    data="2026-06-11",
+                    medicamentos=medicamentos_encontrados,
+                    posologia="Conforme orientação do dentista",
+                )
+                if prescription:
+                    logger.info(f"Prescrição criada: {prescription.get('id')}")
+            except Exception as e:
+                logger.error(f"Erro ao criar prescrição: {e}")
+
+    async def _call_agent(self, message: str) -> str:
+        """Chama o Hermes Agent via CLI."""
+        try:
+            env = os.environ.copy()
+            env.setdefault("OPENROUTER_API_KEY", "")
+
+            proc = await asyncio.create_subprocess_exec(
+                "hermes",
+                "chat",
+                "-q",
+                message,
+                "-m",
+                self._model,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=120
+            )
+
+            output = stdout.decode("utf-8", errors="replace")
+            if stderr:
+                logger.debug(
+                    f"HermesAgentLLM stderr: {stderr.decode('utf-8', errors='replace')[:200]}"
+                )
+
+            response = self._extract_response(output)
+            return response if response else "Desculpe, não consegui processar."
+
+        except asyncio.TimeoutError:
+            logger.error("HermesAgentLLM: timeout após 120s")
+            return "O sistema demorou para responder. Tente novamente."
+        except FileNotFoundError:
+            logger.error("HermesAgentLLM: comando 'hermes' não encontrado")
+            return "Sistema indisponível."
         except Exception as e:
-            logger.error(f"Erro Agent: {e}")
+            logger.error(f"HermesAgentLLM erro: {e}")
             return "Erro ao processar. Tente novamente."
+
+    def _extract_response(self, output: str) -> str:
+        """Extrai a resposta limpa do output do hermes CLI."""
+        if not output:
+            return ""
+
+        lines = output.strip().split("\n")
+        response_lines = []
+        in_response = False
+
+        for line in lines:
+            if "─" in line and "Hermes" in line:
+                in_response = True
+                continue
+            if in_response and line.strip():
+                clean = re.sub(r'\x1b\[[0-9;]*m', '', line).strip()
+                if clean and not clean.startswith("Query:"):
+                    response_lines.append(clean)
+
+        if response_lines:
+            return "\n".join(response_lines).strip()
+
+        if "Query:" in output:
+            after = output.split("Query:")[-1].strip()
+            return re.sub(r'\x1b\[[0-9;]*m', '', after).strip()
+
+        return output.strip()
