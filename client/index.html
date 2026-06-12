@@ -433,6 +433,8 @@
         // ── Quick Actions (envia via REST API) ────────────────────
         function sendQuick(text) {
             addTranscript('patient', text);
+            statusProcessing.classList.add('processing');
+            processingLabel.textContent = 'Pensando...';
             fetch('/agent/chat', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -440,9 +442,13 @@
             })
             .then(r => r.json())
             .then(data => {
+                statusProcessing.classList.remove('processing');
+                processingLabel.textContent = 'Processando';
                 addTranscript('agent', data.response);
             })
             .catch(err => {
+                statusProcessing.classList.remove('processing');
+                processingLabel.textContent = 'Processando';
                 addTranscript('system', 'Erro ao enviar mensagem.');
             });
         }

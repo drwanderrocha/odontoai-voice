@@ -103,17 +103,22 @@ async def root():
 
 @app.post("/agent/chat")
 async def agent_chat_proxy(request: dict):
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(f"{AGENT_URL}/chat", json=request)
-            return JSONResponse(content=resp.json())
-    except httpx.ConnectError:
+    """Chat direto com o Hermes Agent (sem Pipecat)."""
+    from src.services.hermes_agent_llm import HermesAgentLLMService
+
+    message = request.get("message", "")
+    if not message:
         return JSONResponse(
-            status_code=503,
-            content={"error": "Agent nao disponivel"},
+            status_code=422,
+            content={"error": "Campo 'message' é obrigatório"},
         )
+
+    try:
+        llm = HermesAgentLLMService()
+        response = await llm._call_agent(message)
+        return JSONResponse(content={"response": response})
     except Exception as e:
-        logger.error(f"Erro no proxy do agent: {e}")
+        logger.error(f"Erro no agent chat: {e}")
         return JSONResponse(
             status_code=500,
             content={"error": str(e)},
