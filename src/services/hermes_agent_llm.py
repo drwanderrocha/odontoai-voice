@@ -47,6 +47,9 @@ class HermesAgentLLMService(LLMService):
         # Histórico de mensagens para contexto
         self._conversation_history: list[dict] = []
 
+        # Session ID fixo para manter contexto entre chamadas
+        self._hermes_session_id: Optional[str] = None
+
         logger.info(f"HermesAgentLLM: model={self._model}, dentist={self._dentist_id}")
 
     def can_generate_metrics(self) -> bool:
@@ -279,44 +282,96 @@ class HermesAgentLLMService(LLMService):
                 logger.error(f"Erro ao criar prescrição: {e}")
 
     async def _call_agent(self, message: str) -> str:
-        """Chama o Hermes Agent via CLI."""
-        try:
-            env = os.environ.copy()
-            env.setdefault("OPENROUTER_API_KEY", "")
+        """Chama o Hermes Agent via CLI com retry e readline em tempo real."""
+        max_retries = 2
+        for attempt in range(1, max_retries + 1):
+            try:
+                env = os.environ.copy()
+                env.setdefault("OPENROUTER_API_KEY", "")
 
-            proc = await asyncio.create_subprocess_exec(
-                "hermes",
-                "chat",
-                "-q",
-                message,
-                "-m",
-                self._model,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=120
-            )
+                # Montar comando
+                cmd = ["hermes", "chat", "-q", message, "-m", self._model]
 
-            output = stdout.decode("utf-8", errors="replace")
-            if stderr:
-                logger.debug(
-                    f"HermesAgentLLM stderr: {stderr.decode('utf-8', errors='replace')[:200]}"
+                # Se já temos uma sessão, usar --resume para manter contexto
+                if self._hermes_session_id:
+                    cmd_resume = ["hermes", "--resume", self._hermes_session_id, "chat", "-q", message, "-m", self._model]
+                    # Testar se --resume funciona
+                    cmd = cmd_resume
+                    logger.info(f"HermesAgentLLM: usando --resume {self._hermes_session_id}")
+
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    env=env,
                 )
 
-            response = self._extract_response(output)
-            return response if response else "Desculpe, não consegui processar."
+                if proc.stdout is None:
+                    logger.error("HermesAgentLLM: stdout é None")
+                    if attempt < max_retries:
+                        await asyncio.sleep(2)
+                        continue
+                    return "Erro ao processar."
 
-        except asyncio.TimeoutError:
-            logger.error("HermesAgentLLM: timeout após 120s")
-            return "O sistema demorou para responder. Tente novamente."
-        except FileNotFoundError:
-            logger.error("HermesAgentLLM: comando 'hermes' não encontrado")
-            return "Sistema indisponível."
-        except Exception as e:
-            logger.error(f"HermesAgentLLM erro: {e}")
-            return "Erro ao processar. Tente novamente."
+                # Ler output em tempo real (evita travar no buffer)
+                output_lines = []
+                while True:
+                    try:
+                        line = await asyncio.wait_for(
+                            proc.stdout.readline(), timeout=180
+                        )
+                    except asyncio.TimeoutError:
+                        break
+                    if not line:
+                        break
+                    decoded = line.decode("utf-8", errors="replace")
+                    output_lines.append(decoded)
+                    logger.debug(f"hermes stdout: {decoded.strip()[:100]}")
+
+                await proc.wait()
+
+                output = "".join(output_lines)
+                response = self._extract_response(output)
+
+                # Extrair session ID do output para próxima chamada
+                self._extract_session_id(output)
+
+                if response:
+                    return response
+
+                logger.warning(
+                    f"HermesAgentLLM: resposta vazia (tentativa {attempt})"
+                )
+                if attempt < max_retries:
+                    await asyncio.sleep(2)
+
+            except asyncio.TimeoutError:
+                logger.error(
+                    f"HermesAgentLLM: timeout (tentativa {attempt})"
+                )
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                if attempt < max_retries:
+                    await asyncio.sleep(3)
+            except FileNotFoundError:
+                logger.error("HermesAgentLLM: comando 'hermes' não encontrado")
+                return "Sistema indisponível."
+            except Exception as e:
+                logger.error(f"HermesAgentLLM erro (tentativa {attempt}): {e}")
+                if attempt < max_retries:
+                    await asyncio.sleep(2)
+
+        return "O sistema demorou para responder. Tente novamente."
+
+    def _extract_session_id(self, output: str):
+        """Extrai o session ID do output do hermes para usar --resume."""
+        import re
+        match = re.search(r"Resume this session with:\s*\n\s*hermes --resume (\S+)", output)
+        if match:
+            self._hermes_session_id = match.group(1)
+            logger.info(f"HermesAgentLLM: session ID = {self._hermes_session_id}")
 
     def _extract_response(self, output: str) -> str:
         """Extrai a resposta limpa do output do hermes CLI."""

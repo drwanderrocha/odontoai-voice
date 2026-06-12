@@ -64,6 +64,7 @@
         .status-dot.connected { background: #22c55e; box-shadow: 0 0 8px #22c55e; }
         .status-dot.recording { background: #ef4444; box-shadow: 0 0 8px #ef4444; animation: pulse 1s infinite; }
         .status-dot.speaking { background: #3b82f6; box-shadow: 0 0 8px #3b82f6; }
+        .status-dot.processing { background: #f59e0b; box-shadow: 0 0 8px #f59e0b; animation: pulse 0.8s infinite; }
 
         @keyframes pulse {
             0%, 100% { opacity: 1; }
@@ -207,6 +208,10 @@
                 <div class="status-dot" id="status-tts"></div>
                 <span>Voz</span>
             </div>
+            <div class="status-item">
+                <div class="status-dot" id="status-processing"></div>
+                <span id="processing-label">Processando</span>
+            </div>
         </div>
 
         <div class="volume-bar" id="volume-bar">
@@ -259,6 +264,8 @@
         const statusWs = document.getElementById('status-ws');
         const statusMic = document.getElementById('status-mic');
         const statusTts = document.getElementById('status-tts');
+        const statusProcessing = document.getElementById('status-processing');
+        const processingLabel = document.getElementById('processing-label');
         const volumeBar = document.getElementById('volume-bar');
 
         // ── WebSocket ─────────────────────────────────────────────
@@ -305,10 +312,16 @@
                     addTranscript('patient', data.text);
                     break;
                 case 'response':
+                    statusProcessing.classList.remove('processing');
+                    processingLabel.textContent = 'Processando';
                     addTranscript('agent', data.text);
                     break;
                 case 'status':
                     addTranscript('system', data.message);
+                    break;
+                case 'processing':
+                    statusProcessing.classList.add('processing');
+                    processingLabel.textContent = data.message || 'Processando...';
                     break;
                 default:
                     console.log('Mensagem:', data);
@@ -377,7 +390,9 @@
             micBtn.classList.remove('recording');
             micBtn.textContent = '🎤';
             statusMic.classList.remove('recording');
-            addTranscript('system', 'Processando...');
+            statusProcessing.classList.add('processing');
+            processingLabel.textContent = 'Processando...';
+            addTranscript('system', 'Processando áudio...');
         }
 
         function playAudio(blob) {
