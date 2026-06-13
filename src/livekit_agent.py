@@ -463,25 +463,29 @@ async def entrypoint(ctx: JobContext):
 if __name__ == "__main__":
     import sys
 
+    # Garantir que o diretorio raiz do projeto esta no path
+    # (necessario para imports como src.services.prontuario_service)
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
     # LiveKit Agents SDK v1.6.0+ usa WorkerOptions em vez de AgentApp
     try:
         from livekit.agents import WorkerOptions
 
         opts = WorkerOptions(
-            entrypoint_f=entrypoint,
+            entrypoint_fnc=entrypoint,
         )
 
-        # Tentar rodar com cli.run_app primeiro, depois lk CLI
-        try:
-            cli.run_app(opts)
-        except Exception:
-            # Fallback: usar lk CLI
-            logger.info("Usando lk CLI...")
-            subprocess.run(["lk", "agent", "start", "--agent-name", "odontoai"])
-    except ImportError:
+        cli.run_app(opts)
+    except (ImportError, TypeError):
         # Versões antigas: usar cli.AgentApp
-        cli.run_app(
-            cli.AgentApp(
-                entrypoint_f=entrypoint,
-            ),
-        )
+        try:
+            cli.run_app(
+                cli.AgentApp(
+                    entrypoint_f=entrypoint,
+                ),
+            )
+        except Exception as e:
+            logger.error(f"Falha ao iniciar agente: {e}")
+            sys.exit(1)
