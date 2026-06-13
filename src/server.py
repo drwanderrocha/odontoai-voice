@@ -82,17 +82,21 @@ async def health_check():
 
 @app.get("/")
 async def root():
+    # Redirecionar para o cliente LiveKit
+    livekit_path = os.path.join("client", "livekit.html")
+    if os.path.exists(livekit_path):
+        with open(livekit_path, "r", encoding="utf-8") as f:
+            return HTMLResponse(content=f.read())
     index_path = os.path.join("client", "index.html")
     if os.path.exists(index_path):
         with open(index_path, "r", encoding="utf-8") as f:
             return HTMLResponse(content=f.read())
     return JSONResponse(content={
         "service": "OdontoAi Voice",
-        "version": "1.0.0",
+        "version": "2.0.0",
         "endpoints": {
             "health": "/health",
-            "websocket": "/ws",
-            "client": "/static/index.html",
+            "livekit_client": "/",
             "agent_chat": "/agent/chat",
             "prontuario": "/api/patients",
         },
@@ -136,6 +140,47 @@ async def agent_triagem_proxy(request: dict):
             status_code=503,
             content={"error": "Agent nao disponivel"},
         )
+
+
+# ── LiveKit Token Endpoint ────────────────────────────────────
+
+@app.get("/api/livekit/token")
+async def livekit_token(room: str = "odontoai", username: str = None):
+    """Gera um token JWT para conectar ao LiveKit Server."""
+    try:
+        from livekit import api
+    except ImportError:
+        return JSONResponse(
+            status_code=500,
+            content={"error": "livekit SDK nao instalado"},
+        )
+
+    api_key = os.getenv("LIVEKIT_API_KEY", "dev_1611204dc11fd2e1d8064eef7ef18415")
+    api_secret = os.getenv("LIVEKIT_API_SECRET", "326044b2d14e31a84db6388f61ee701586fc7e58f606ecc11b09c3269e601c34")
+
+    if not username:
+        import uuid
+        username = f"user_{uuid.uuid4().hex[:8]}"
+
+    token = (
+        api.AccessToken(api_key, api_secret)
+        .with_identity(username)
+        .with_name(username)
+        .with_grants(api.VideoGrants(
+            room_join=True,
+            room=room,
+            can_publish=True,
+            can_subscribe=True,
+        ))
+        .to_jwt()
+    )
+
+    return JSONResponse(content={
+        "token": token,
+        "url": os.getenv("LIVEKIT_URL", "ws://localhost:7880"),
+        "room": room,
+        "username": username,
+    })
 
 
 # ── WebSocket para Pipecat ─────────────────────────────────────

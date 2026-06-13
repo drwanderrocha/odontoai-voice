@@ -1,0 +1,7 @@
+port: 7880
+
+keys:
+  dev_1611204dc11fd2e1d8064eef7ef18415: 326044b2d14e31a84db6388f61ee701586fc7e58f606ecc11b09c3269e601c34
+
+logging:
+  level: debug
